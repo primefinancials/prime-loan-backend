@@ -11,6 +11,13 @@ export interface Profit extends Document {
   type: "realized" | "unrealized";
   isRealized: boolean;
   realizedAt?: Date;
+  /**
+   * Set while a sweep is in flight. Two things try to collect a fee - the
+   * request that earned it, and the profit-realization worker that exists to
+   * retry the ones that failed - so without a claim they can both sweep the
+   * same profit and charge the customer twice.
+   */
+  sweepStartedAt?: Date | null;
   date: Date;
   description?: string;
 }
@@ -25,6 +32,7 @@ const ProfitSchema = new Schema<Profit>(
     type: { type: String, enum: ["realized", "unrealized"], required: true },
     isRealized: { type: Boolean, required: true },
     realizedAt: { type: Date },
+    sweepStartedAt: { type: Date, default: null },
     date: { type: Date, default: Date.now },
     description: { type: String },
   },

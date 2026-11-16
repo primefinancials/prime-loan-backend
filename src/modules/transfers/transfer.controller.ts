@@ -121,7 +121,15 @@ export class TransferController {
           // without blocking the response. If it fails, the profit stays
           // unrealized and the profit-realization worker retries it - which
           // is exactly what that worker already exists to do.
-          const feeReference = UuidService.generate();
+          // Derive the fee's reference from the transfer it belongs to, rather
+          // than a fresh random one. A random reference is unique by
+          // definition, so it defeats the duplicate check in
+          // recordRealizedProfit: if this endpoint ever runs twice for one
+          // transfer (a client retry after a slow response, say) the
+          // idempotency key stops the transfer duplicating but a random fee
+          // reference would sail straight through and charge the customer a
+          // second time. One transfer, one fee reference.
+          const feeReference = `fee:${result.reference}`;
 
           if (profit > 0) {
             await TransferController.profitService.recordProfit({
@@ -304,11 +312,14 @@ export class TransferController {
       const isRefund = req.body.originator_narration.toLowerCase().includes("purchase refund") && !req.body.originator_narration.toLowerCase().includes("trxn");
 
       if (profit && !isRefund) {
+        // Same reasoning as the outgoing path: tie the fee to the credit it
+        // came from. VFD re-delivers wallet alerts, and a random reference
+        // would charge the customer again on every re-delivery.
         await TransferController.profitService.recordRealizedProfit({
           amount: profit,
           source: "transaction",
           userId: txn.userId,
-          reference: UuidService.generate(),
+          reference: `fee:${req.body.reference}`,
         });
       }
 

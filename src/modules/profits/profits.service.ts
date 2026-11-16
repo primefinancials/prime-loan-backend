@@ -13,6 +13,13 @@ export class ProfitService {
    * Record a new realized profit
    */
   /**
+   * How long a sweep may hold its claim before another sweeper may take over.
+   * Long enough to cover a slow VFD call, short enough that a crashed sweep
+   * is retried promptly by the worker.
+   */
+  private static readonly SWEEP_CLAIM_TIMEOUT_MS = 5 * 60 * 1000;
+
+  /**
    * The name a fee carries on the customer's statement, by what they were
    * doing when it was charged.
    */
@@ -51,14 +58,57 @@ export class ProfitService {
         type: "unrealized",
         isRealized: false,
       });
+      await profit.save();
     }
 
     if (params.amount <= 0) {
       profit.type = "realized";
       profit.isRealized = true;
       profit.realizedAt = new Date();
+      profit.sweepStartedAt = null;
       return await profit.save();
     }
+
+    // Already collected - never charge the customer a second time.
+    if (profit.isRealized) {
+      return profit;
+    }
+
+    // ── Claim this profit before touching the customer's money ─────────────
+    //
+    // Two different things sweep fees: the request that earned the fee (which
+    // collects it right away, off the response path) and the
+    // profit-realization worker (which exists to retry the ones that failed).
+    // A sweep takes a few seconds, so if the worker happens to wake during
+    // that window it sees a profit still marked unrealized, sweeps it too,
+    // and the customer is debited TWICE for one transfer. That is exactly
+    // what happened in production: two fee records about 30s apart, from one
+    // transfer with one HTTP request.
+    //
+    // findOneAndUpdate is atomic, so only one caller can move the claim from
+    // "free" to "held" - the loser returns without transferring anything. A
+    // claim older than the timeout is treated as free again, so a sweep that
+    // dies mid-flight (process restart, crash) cannot strand the fee forever.
+    const claimTimeoutAt = new Date(Date.now() - ProfitService.SWEEP_CLAIM_TIMEOUT_MS);
+    const claimed = await Profit.findOneAndUpdate(
+      {
+        _id: profit._id,
+        isRealized: false,
+        $or: [
+          { sweepStartedAt: null },
+          { sweepStartedAt: { $exists: false } },
+          { sweepStartedAt: { $lt: claimTimeoutAt } },
+        ],
+      },
+      { $set: { sweepStartedAt: new Date() } },
+      { new: true }
+    );
+
+    if (!claimed) {
+      // Someone else is already collecting this fee, or already has.
+      return (await Profit.findById(profit._id)) || profit;
+    }
+    profit = claimed;
 
     // Fetch both account infos concurrently for speed
     const [primeRes, userRes] = await Promise.all([
@@ -121,8 +171,11 @@ export class ProfitService {
         profit.type = "realized";
         profit.isRealized = true;
         profit.realizedAt = new Date();
+        profit.sweepStartedAt = null;
       } else {
         await TransferService.failTransfer(transferResult.reference);
+        // Release the claim so the worker can retry this one later.
+        profit.sweepStartedAt = null;
         console.warn(
           `Profit realization failed for reference ${params.reference}:`,
           providerResponse?.message || "Unknown error"
@@ -132,6 +185,8 @@ export class ProfitService {
       if (transferResult) {
         await TransferService.failTransfer(transferResult.reference);
       }
+      // Release the claim so this is retried rather than stranded.
+      profit.sweepStartedAt = null;
       console.error(
         `Error realizing profit for ${params.reference}:`,
         err.response?.data?.message || err.message
