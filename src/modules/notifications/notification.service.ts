@@ -28,7 +28,30 @@ const smtpTransporter = nodemailer.createTransport({
     user: process.env.EMAIL_USERNAME,
     pass: process.env.EMAIL_PASSWORD,
   },
+  // Without these, nodemailer waits on its own default (minutes) for a mail
+  // server that never answers. When this host stopped responding, every send
+  // hung for ~30s, and callers that awaited a send hung with it. Fail fast
+  // instead: an email is worth a few seconds, never a request.
+  connectionTimeout: 5000,
+  greetingTimeout: 5000,
+  socketTimeout: 10000,
 });
+
+// Say once, loudly, at boot if there is no working way to send mail at all.
+// This went unnoticed in production for weeks: RESEND_API_KEY was absent, so
+// every email silently fell through to an SMTP host that never answered.
+if (!process.env.RESEND_API_KEY) {
+  if (process.env.EMAIL_HOST) {
+    emailLogger.warn(
+      { smtpHost: process.env.EMAIL_HOST },
+      "RESEND_API_KEY is not set - falling back to SMTP. Set RESEND_API_KEY to use the HTTPS API."
+    );
+  } else {
+    emailLogger.error(
+      "No email transport configured: RESEND_API_KEY is unset and EMAIL_HOST is empty. No email will be delivered."
+    );
+  }
+}
 
 export class NotificationService {
   private static async sendEmail(to: string, subject: string, html: string) {
