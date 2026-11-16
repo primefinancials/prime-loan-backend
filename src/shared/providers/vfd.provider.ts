@@ -244,6 +244,16 @@ export class VfdProvider {
 
   constructor() { }
 
+  /**
+   * Calls that move money, and so must never be replayed automatically.
+   * Matched on the path rather than the HTTP verb: plenty of harmless VFD
+   * lookups are POSTs too.
+   */
+  private static isMoneyMovingRequest(config: AxiosRequestConfig): boolean {
+    const path = String(config.url || "").split("?")[0];
+    return /\/(transfer|payment|bills?payment|billspaymentstore)/i.test(path);
+  }
+
   private async request<T>(config: AxiosRequestConfig, isRetry = false): Promise<T> {
     const accessToken = await generateBearerToken(customerKey, customerSecret);
 
@@ -299,13 +309,29 @@ export class VfdProvider {
         /unauthorized to use|contact admin|not subscribed|not permitted to use/i.test(providerMessage);
 
       if ((status === 401 || status === 403) && !isSubscriptionProblem && !isRetry) {
-        vfdLogger.warn(
-          { status, vfdMessage: providerMessage },
-          "VFD rejected the bearer token; refreshing it and retrying once"
-        );
+        // The token is stale, so refresh it either way - the next caller
+        // should not inherit a dead token.
         clearBearerToken();
-        const retryConfig = { ...config, url: (config.url || "").replace(baseUrl, "") };
-        return this.request<T>(retryConfig, true);
+
+        // But only REPLAY the call when replaying is safe. A transfer is not
+        // idempotent on our side: if VFD actually executed it and only the
+        // response failed, replaying debits the customer a second time.
+        // Leave the transfer failed instead - it stays PENDING locally and
+        // the transfers-poller settles it from VFD's own record, which is
+        // the authoritative answer to "did this actually happen".
+        if (VfdProvider.isMoneyMovingRequest(config)) {
+          vfdLogger.warn(
+            { status, vfdMessage: providerMessage, url: String(config.url || "").split("?")[0] },
+            "VFD rejected the token on a money-moving call; token refreshed but NOT replaying - the poller will settle it"
+          );
+        } else {
+          vfdLogger.warn(
+            { status, vfdMessage: providerMessage },
+            "VFD rejected the bearer token; refreshing it and retrying once"
+          );
+          const retryConfig = { ...config, url: (config.url || "").replace(baseUrl, "") };
+          return this.request<T>(retryConfig, true);
+        }
       }
 
       // Log what VFD actually said. Axios's own message is only "Request

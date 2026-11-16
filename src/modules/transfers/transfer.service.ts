@@ -195,8 +195,13 @@ export class TransferService {
 
     console.log(" In Complete Transfer")
 
+    // Filled in inside the transaction, dispatched once it has committed, so
+    // a slow or unreachable mail server cannot hold the transaction open or
+    // delay the caller's response.
+    const deferred: { send?: () => void } = {};
+
     try {
-      return await DatabaseService.withTransaction(session, async () => {
+      const result: TransferResult | null = await DatabaseService.withTransaction(session, async () => {
         const transfer = await Transfer.findOne({ reference }).session(session);
         if (!transfer) return null;
 
@@ -269,27 +274,47 @@ export class TransferService {
         await transfer.save({ session });
 
 
-        // 5. Notifications (Awaited as requested, but at the very end of the logic)
+        // 5. Notifications
+        //
+        // These used to be AWAITED, right here, inside the database
+        // transaction. They are decorative - the catch below calls them
+        // "non-fatal" - but awaiting them made them anything but: with the
+        // mail transport unreachable, every transfer sat here for ~30s before
+        // responding, holding a Mongo transaction open the whole time. That
+        // was the entire reason transfers took ~34 seconds.
+        //
+        // Queue them to run after the transaction commits, and do not wait.
         const originatorName = fromUser ? `${fromUser.user_metadata.first_name || ""} ${fromUser.user_metadata.surname || ""}`.trim() : "Prime Loan";
-        
-        try {
-          if (transfer.transferType === 'intra' && toUser) {
-            await NotificationService.sendCreditAlert(toUser, transfer.amount, originatorName || "System", transfer.reference);
+        const notifyCreditTo = transfer.transferType === 'intra' ? toUser : null;
+        const notifyDebitTo = type === "transfer" ? fromUser : null;
+        const notifyAmount = transfer.amount;
+        const notifyReference = transfer.reference;
+
+        deferred.send = () => {
+          if (notifyCreditTo) {
+            NotificationService.sendCreditAlert(notifyCreditTo, notifyAmount, originatorName || "System", notifyReference)
+              .catch((e: any) => logger.warn({ error: e?.message }, 'Credit alert failed (non-fatal)'));
           }
-          if (fromUser && type === "transfer") {
-            await NotificationService.sendDebitAlert(fromUser, transfer.amount);
+          if (notifyDebitTo) {
+            NotificationService.sendDebitAlert(notifyDebitTo, notifyAmount)
+              .catch((e: any) => logger.warn({ error: e?.message }, 'Debit alert failed (non-fatal)'));
           }
-        } catch (notifErr: any) {
-          logger.warn({ error: notifErr.message }, 'Notifications failed (non-fatal)');
-        }
+        };
 
         return {
           traceId: transfer.traceId,
-          status: 'COMPLETED',
+          status: 'COMPLETED' as const,
           transferId: String(transfer._id),
           reference: transfer.reference
         };
       });
+
+      // Fire and forget: these must never delay or fail a settled transfer.
+      if (deferred.send) {
+        try { deferred.send(); } catch { /* already logged per-send */ }
+      }
+
+      return result;
     } finally {
       await session.endSession();
     }
@@ -518,6 +543,25 @@ export class TransferService {
       return null;
     }
 
+    // IDEMPOTENCY. VFD re-delivers a wallet alert when it does not get a
+    // prompt 2xx, and it had every reason to: this handler used to await a
+    // credit email against a mail server that never answered, so the webhook
+    // took ~30s and VFD timed out and sent it again.
+    //
+    // On the second delivery the ledger credit below ran a SECOND time before
+    // Transfer.create hit the unique index on `reference` and threw - so the
+    // customer's ledger was credited twice for one real deposit while only
+    // one transfer record existed. Check first and return the record we
+    // already have.
+    const existing = await Transfer.findOne({ reference: body.reference });
+    if (existing) {
+      logger.info(
+        { reference: body.reference, account: body.account_number },
+        'Wallet alert already processed - ignoring duplicate delivery'
+      );
+      return existing;
+    }
+
     const userAccountRes = await TransferService.vfdProvider.getAccountInfo(user.user_metadata.accountNo || "");
     if (!userAccountRes.data) return null;
 
@@ -566,11 +610,13 @@ export class TransferService {
       { new: true, upsert: true }
     )
 
-    try {
-      await NotificationService.sendCreditAlert(user, body.amount, body.originator_account_name, body.reference);
-    } catch (emailError) {
-      console.warn('Failed to send credit alert email (non-fatal):', emailError);
-    }
+    // Do not await: a webhook that waits on the mail server is a webhook the
+    // provider times out and re-delivers, which is how the duplicate credits
+    // above were created in the first place.
+    NotificationService.sendCreditAlert(user, body.amount, body.originator_account_name, body.reference)
+      .catch((emailError: any) =>
+        logger.warn({ error: emailError?.message, reference: body.reference }, 'Credit alert email failed (non-fatal)')
+      );
 
     return txn;
   }

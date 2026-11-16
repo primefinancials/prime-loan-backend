@@ -51,11 +51,21 @@ export class ProfitRealizationCron {
    */
   private static async processUnrealizedProfits() {
     try {
+      // Leave brand-new profits alone. The request that earned a fee collects
+      // it itself, immediately but off the response path, and that sweep takes
+      // a few seconds. If this worker grabs one mid-sweep it collects the same
+      // fee a second time and the customer is debited twice. recordRealizedProfit
+      // also takes an atomic claim, so this is the second line of defence
+      // rather than the only one - but it keeps the worker out of the window
+      // entirely instead of relying on the claim every time.
+      const settleWindowAgo = new Date(Date.now() - 2 * 60 * 1000);
+
       const unrealizedProfits = await Profit.find({
         type: "unrealized",
         isRealized: false,
         source: "transaction",
         amount: { $gt: 0 },
+        createdAt: { $lt: settleWindowAgo },
       }).lean();
 
       if (unrealizedProfits.length === 0) {
