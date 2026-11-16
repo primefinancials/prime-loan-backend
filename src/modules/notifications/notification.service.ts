@@ -20,10 +20,18 @@ const resendClient = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_
 
 const EMAIL_FROM = process.env.EMAIL_FROM || "Prime Finance <info@primefinance.live>";
 
+const SMTP_PORT = Number(process.env.EMAIL_PORT_NUMBER) || 587;
+
 const smtpTransporter = nodemailer.createTransport({
   host: process.env.EMAIL_HOST,
-  port: Number(process.env.EMAIL_PORT_NUMBER) || 587,
-  secure: false,
+  port: SMTP_PORT,
+  // Port 465 speaks TLS from the first byte; 587 and 25 start in plaintext
+  // and upgrade with STARTTLS. This was hardcoded to false while the server
+  // was configured for 465, so nodemailer opened a plaintext socket to a
+  // TLS-only port and then waited for a greeting that, by definition, could
+  // never arrive in plaintext - "Greeting never received", 54,660 times, and
+  // not one email delivered.
+  secure: SMTP_PORT === 465,
   auth: {
     user: process.env.EMAIL_USERNAME,
     pass: process.env.EMAIL_PASSWORD,
