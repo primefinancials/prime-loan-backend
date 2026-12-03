@@ -68,6 +68,12 @@ export class KYCService {
     // silently drop a user back to Tier 1.
     let currentTier = Number((user.user_metadata as any)?.vfdTier) || 1;
     let vfdKycStatus: any = null;
+    // Whether the BANK actually told us anything this time. Both of its tier
+    // endpoints currently answer HTTP 200 with an empty body, which read as
+    // "no data" and was then quietly papered over. Admins need to see the
+    // difference between "the bank says Tier 1" and "the bank said nothing".
+    let bankAnswered = false;
+    let bankTier: number | null = null;
 
     if (accountNo) {
       try {
@@ -75,17 +81,24 @@ export class KYCService {
           withTimeout(this.vfdProvider.getAccountTier(accountNo), 4000),
           withTimeout(this.vfdProvider.getKYCStatus(accountNo), 4000),
         ]);
-        const vfdTier = Number(
-          (tierRes.status === 'fulfilled' && (tierRes.value as any)?.data?.currentTier) ||
-          (kycRes.status === 'fulfilled' && (kycRes.value as any)?.data?.currentTier) ||
-          0
-        );
-        if (vfdTier > currentTier) currentTier = vfdTier; // only ever upgrade
-        if (kycRes.status === 'fulfilled') vfdKycStatus = (kycRes.value as any)?.data ?? null;
+        const tierVal = tierRes.status === 'fulfilled' ? (tierRes.value as any) : null;
+        const kycVal = kycRes.status === 'fulfilled' ? (kycRes.value as any) : null;
+
+        // An empty string is what VFD returns when the endpoint is not
+        // enabled for us. It is not an answer.
+        const hasBody = (v: any) => !!v && typeof v === 'object' && !!v.data;
+        bankAnswered = hasBody(tierVal) || hasBody(kycVal);
+
+        const reported = Number(tierVal?.data?.currentTier || kycVal?.data?.currentTier || 0);
+        if (reported > 0) bankTier = reported;
+        if (reported > currentTier) currentTier = reported; // only ever upgrade
+        if (hasBody(kycVal)) vfdKycStatus = kycVal.data;
       } catch {
         /* best effort */
       }
     }
+
+    const pendingBankTier = Number((user.user_metadata as any)?.pendingBankTier) || null;
 
     const pendingRequest = await KYCUpgradeRequest.findOne({ userId, status: 'pending' }).sort({ submittedAt: -1 });
 
@@ -93,7 +106,16 @@ export class KYCService {
       accountNo,
       currentTier,
       tierLimits: this.getTierLimits(currentTier),
-      vfdKycStatus: vfdKycStatus?.kycStatus ?? (currentTier >= 3 ? 'verified' : 'unknown'),
+      // Never invent a bank status. This previously reported "verified"
+      // whenever our own tier was 3, even when the bank had said nothing at
+      // all, so a customer the bank had never upgraded looked fully verified.
+      vfdKycStatus: vfdKycStatus?.kycStatus ?? (bankAnswered ? 'unknown' : 'bank_did_not_respond'),
+      bankAnswered,
+      bankTier,
+      // Set when an admin approved an upgrade the bank has not applied. While
+      // this is set, the customer's real limits are still their old tier's.
+      pendingBankTier,
+      tierMismatch: pendingBankTier !== null || (bankTier !== null && bankTier < currentTier),
       vfdDocuments: vfdKycStatus?.documents ?? [],
       pendingUpgrade: pendingRequest
         ? {
@@ -377,28 +399,65 @@ export class KYCService {
     const address = request.address || user.user_metadata?.address;
     const dob = user.user_metadata?.dateOfBirth;
 
-    if (request.requestedTier !== 3) {
-      return { attempted: false, reason: 'tier2_no_vfd_endpoint' };
-    }
+    // Tier 2 used to return here without ever telling the bank, on the
+    // belief that there was no endpoint for it. There is: /client/tiers/upgrade.
+    // Skipping it is why customers were shown "Tier 2" by us while the bank
+    // still held them at Tier 1, and then had their withdrawals refused.
     const missing = [
-      !bvn && 'BVN', !nin && 'NIN', !address && 'address', !dob && 'date of birth',
+      !bvn && 'BVN', !nin && 'NIN', !address && 'address',
     ].filter(Boolean);
     if (missing.length) {
-      return { attempted: false, reason: `missing_fields`, missing };
+      return { attempted: false, reason: 'missing_fields', missing };
     }
 
-    const vfdSync: any = { attempted: true, at: new Date() };
+    const vfdSync: any = { attempted: true, at: new Date(), targetTier: request.requestedTier };
+
+    // The dedicated upgrade endpoint is the right call for an account that
+    // already exists. createClientWithBVNNIN is an account CREATION endpoint
+    // and was only ever a stand-in; it stays as a fallback for Tier 3 because
+    // it is the path that has worked before.
     try {
       const res: any = await withTimeout(
-        this.vfdProvider.createClientWithBVNNIN({ bvn, nin, address, dateOfBirth: dob }),
+        this.vfdProvider.upgradeAccountTier({
+          accountNo,
+          targetTier: request.requestedTier,
+          documentReferences: request.documents ? Object.values(request.documents) : [],
+          address,
+          phone: user.user_metadata?.phone,
+        } as any),
         20000
       );
-      vfdSync.ok = String(res?.status) === '00' || !!res?.data?.accountNo;
-      vfdSync.response = res?.message || res?.status;
+      vfdSync.endpoint = 'client/tiers/upgrade';
+      vfdSync.ok = String(res?.status) === '00';
+      vfdSync.response = res?.message || res?.status || '(empty response)';
     } catch (err: any) {
+      vfdSync.endpoint = 'client/tiers/upgrade';
       vfdSync.ok = false;
-      vfdSync.error = err?.message;
-      logger.warn({ requestId: request._id, accountNo, err: err?.message }, 'VFD tier upgrade sync failed - admin can retry');
+      vfdSync.error = err?.response?.data?.message || err?.message;
+      vfdSync.httpStatus = err?.response?.status;
+    }
+
+    if (!vfdSync.ok && request.requestedTier === 3 && dob) {
+      try {
+        const res: any = await withTimeout(
+          this.vfdProvider.createClientWithBVNNIN({ bvn, nin, address, dateOfBirth: dob }),
+          20000
+        );
+        vfdSync.fallbackEndpoint = 'client/tiers/individual';
+        vfdSync.ok = String(res?.status) === '00' || !!res?.data?.accountNo;
+        vfdSync.fallbackResponse = res?.message || res?.status;
+      } catch (err: any) {
+        vfdSync.fallbackEndpoint = 'client/tiers/individual';
+        vfdSync.fallbackError = err?.response?.data?.message || err?.message;
+        vfdSync.fallbackHttpStatus = err?.response?.status;
+      }
+    }
+
+    if (!vfdSync.ok) {
+      logger.warn(
+        { requestId: request._id, accountNo, targetTier: request.requestedTier, vfdSync },
+        'VFD tier upgrade did NOT take effect at the bank - the customer is still on their old tier there'
+      );
     }
     return vfdSync;
   }
@@ -446,15 +505,36 @@ export class KYCService {
     request.markModified('meta');
     await request.save();
 
-    (user.user_metadata as any).vfdTier = request.requestedTier;
+    // Only raise the customer's tier once the BANK has actually applied it.
+    //
+    // This used to be set unconditionally, which is the single most damaging
+    // thing in this flow. Of the first eleven approvals in production, the
+    // bank was never told in nine and refused the other two, yet every one of
+    // those customers was shown an upgraded tier. One of them then received
+    // NGN 2.19m into an account the bank still held at Tier 1 and could not
+    // withdraw it, because the bank enforces the tier it knows about, not the
+    // one we display. Approving is the admin's decision and still stands;
+    // the tier is the bank's to grant.
+    if (vfdSync?.ok) {
+      (user.user_metadata as any).vfdTier = request.requestedTier;
+      (user.user_metadata as any).pendingBankTier = null;
+    } else {
+      (user.user_metadata as any).pendingBankTier = request.requestedTier;
+      logger.warn(
+        { requestId, userId: request.userId, requestedTier: request.requestedTier, vfdSync },
+        'Approved locally but the bank has NOT applied this tier - customer limits are unchanged'
+      );
+    }
     if (bvn && !user.user_metadata?.bvn) (user.user_metadata as any).bvn = bvn;
     if (nin && !user.user_metadata?.nin) (user.user_metadata as any).nin = nin;
+    user.markModified('user_metadata');
     await user.save();
 
-    try {
-      await NotificationService.sendKycApproved(user as any, request.requestedTier);
-    } catch (err: any) {
-      logger.warn({ requestId, err: err.message }, 'KYC approval email failed (non-fatal)');
+    // Do not congratulate a customer on an upgrade the bank has not granted:
+    // that is what sent someone to fund an account they could not draw from.
+    if (vfdSync?.ok) {
+      NotificationService.sendKycApproved(user as any, request.requestedTier)
+        .catch((err: any) => logger.warn({ requestId, err: err?.message }, 'KYC approval email failed (non-fatal)'));
     }
 
     logger.info({ requestId, adminId, userId: request.userId, newTier: request.requestedTier, vfdSync }, 'Tier upgrade approved');
