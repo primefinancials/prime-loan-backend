@@ -251,7 +251,8 @@ export class VfdProvider {
    */
   private static isMoneyMovingRequest(config: AxiosRequestConfig): boolean {
     const path = String(config.url || "").split("?")[0];
-    return /\/(transfer|payment|bills?payment|billspaymentstore)/i.test(path);
+    const segment = (path.split("/").filter(Boolean).pop() || "").toLowerCase();
+    return ["transfer", "payment", "billspayment", "billspaymentstore"].includes(segment);
   }
 
   private async request<T>(config: AxiosRequestConfig, isRetry = false): Promise<T> {
@@ -308,7 +309,25 @@ export class VfdProvider {
       const isSubscriptionProblem =
         /unauthorized to use|contact admin|not subscribed|not permitted to use/i.test(providerMessage);
 
-      if ((status === 401 || status === 403) && !isSubscriptionProblem && !isRetry) {
+      // VFD also answers ordinary business declines with 401/403 rather than
+      // a 4xx that means what it says. "Insufficient Balance" arrives as a
+      // 403, and before this was recognised it was read as an auth failure:
+      // the shared token was thrown away and the call was replayed. For a
+      // transfer that is the worst possible reaction, because a decline we
+      // misread as an auth problem is a transfer we try to send twice.
+      // A decline is the bank's final answer. Do not refresh, do not replay.
+      const isBusinessDecline =
+        /insufficient\s*balance|limit\s*exceed|exceeds?\s*limit|invalid\s*account|account\s*(not\s*found|closed|blocked|restricted)|do\s*not\s*honou?r|duplicate/i
+          .test(providerMessage);
+
+      if ((status === 401 || status === 403) && (isSubscriptionProblem || isBusinessDecline)) {
+        vfdLogger.warn(
+          { status, vfdMessage: providerMessage, url: String(config.url || "").split("?")[0] },
+          isBusinessDecline
+            ? "VFD declined the request on its merits; token left alone and not retried"
+            : "VFD says this account is not subscribed to that product; token left alone and not retried"
+        );
+      } else if ((status === 401 || status === 403) && !isRetry) {
         // The token is stale, so refresh it either way - the next caller
         // should not inherit a dead token.
         clearBearerToken();
