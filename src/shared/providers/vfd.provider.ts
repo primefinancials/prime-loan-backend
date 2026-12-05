@@ -16,6 +16,7 @@ import axios, { AxiosRequestConfig, AxiosError } from "axios";
 import https from "https";
 import pino from "pino";
 import { generateBearerToken, clearBearerToken } from "../utils/generateBearerToken";
+import { assertVfdConnected, isVfdConnected } from "./vfd.switch";
 import { customerKey, customerSecret, baseUrl } from "../../config";
 
 /* ---------- TYPES ---------- */
@@ -237,6 +238,14 @@ export interface VfdBillPayRequest {
 
 const vfdLogger = pino({ name: "vfd-provider" });
 
+if (!isVfdConnected()) {
+  vfdLogger.warn(
+    { VFD_ENABLED: process.env.VFD_ENABLED },
+    "VFD IS DISCONNECTED by configuration. No transfers, deposits, balance reads, " +
+      "account creation or VFD bill payments will work. Set VFD_ENABLED=true and restart to reconnect."
+  );
+}
+
 export class VfdProvider {
   private billsBaseUrl = "https://api-apps.vfdbank.systems/vtech-bills/api/v2/billspaymentstore/";
   private kycBaseUrl = "https://api-apps.vfdbank.systems/vtech-kyc/api/v2/kyc/";
@@ -256,6 +265,10 @@ export class VfdProvider {
   }
 
   private async request<T>(config: AxiosRequestConfig, isRetry = false): Promise<T> {
+    // Every VFD call in the codebase funnels through here, so this one line
+    // is the whole disconnect. Nothing leaves the building while it is off.
+    assertVfdConnected(`${(config.method || "get").toUpperCase()} ${String(config.url || "").split("?")[0]}`);
+
     const accessToken = await generateBearerToken(customerKey, customerSecret);
 
     config.headers = {

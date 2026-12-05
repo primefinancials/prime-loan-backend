@@ -1,5 +1,6 @@
 import axios from "axios";
 import { authUrl } from "../../config";
+import { assertVfdConnected } from "../providers/vfd.switch";
 
 let cachedToken: string | null = null;
 let tokenPromise: Promise<string> | null = null;
@@ -16,6 +17,10 @@ interface TokenRequestBody {
 }
 
 export const generateBearerToken = async (consumerKey: string, consumerSecret: string): Promise<string> => {
+  // Refuse before the credential check, so a disconnected environment that
+  // has also had its keys removed still reports the real reason.
+  assertVfdConnected("auth/token");
+
   if (!consumerKey || !consumerSecret) {
     throw new Error("Consumer Key or Consumer Secret is missing.");
   }
