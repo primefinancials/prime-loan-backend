@@ -21,6 +21,7 @@ import { AdminPermission } from "../users/user.interface";
 import { LoanService } from "../loans/loan.service";
 import profitsModel from "../profits/profits.model";
 import { profitService } from "../profits/profits.service";
+import { isVfdConnected, isVfdDisconnectedError } from "../../shared/providers/vfd.switch";
 
 export interface AdminStats {
   users: {
@@ -356,10 +357,18 @@ export class AdminService {
       health.database = 'down';
     }
 
-    try {
-      await this.vfdProvider.getPrimeAccountInfo();
-    } catch (error) {
-      health.providers.vfd = 'down';
+    // "Disconnected" and "down" must not look the same on a status board.
+    // One is a decision we made, the other is an incident; reporting a
+    // deliberate disconnect as an outage sends people hunting for a fault
+    // that does not exist.
+    if (!isVfdConnected()) {
+      health.providers.vfd = 'disconnected' as any;
+    } else {
+      try {
+        await this.vfdProvider.getPrimeAccountInfo();
+      } catch (error) {
+        health.providers.vfd = isVfdDisconnectedError(error) ? ('disconnected' as any) : 'down';
+      }
     }
 
     // TODO: Add Redis health-check (ping) and worker status introspection
